@@ -1,0 +1,76 @@
+# Central configuration for Lab 2: Fine-tuning Granite-Docling-258M for Handwritten OCR
+# Single source of truth ensuring identical checkpoint, splits, preprocessing, and inference across E0-E4.
+
+seed: 42
+
+model:
+  model_id: "ibm-granite/granite-docling-258M"
+  prompt: "Convert this page to docling."
+  image_longest_edge: 1024       # Keeps wide handwritten lines legible while fitting cleanly on Colab T4 (16 GB)
+  do_image_splitting: true
+  # On NVIDIA T4 (compute capability 7.5, no native bf16), float32 avoids the known fp16/bf16 '!!!!!!' bug
+  # and guarantees E1 full fine-tuning exceeds the >4 GB VRAM requirement while staying safely <16 GB.
+  dtype_policy: "auto_t4_safe"   # Uses float32 on pre-Ampere GPUs (e.g. T4), bfloat16 on Ampere+ if desired or forced float32
+  force_float32_on_t4: true
+  attn_implementation: "eager"
+
+dataset:
+  name: "Teklia/IAM-line"
+  train_samples: 1200            # Reproducible subset from 6,482 train lines (set null for full split)
+  val_samples: 200               # Reproducible subset from 976 validation lines
+  test_samples: 300              # Reproducible subset from 2,915 test lines
+  max_label_length: 128
+
+training:
+  num_train_epochs: 3
+  per_device_train_batch_size: 4
+  per_device_eval_batch_size: 4
+  gradient_accumulation_steps: 4 # Effective batch size = 16 across all experiments
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  lr_scheduler_type: "cosine"
+  logging_steps: 10
+  eval_strategy: "epoch"
+  save_strategy: "no"
+  gradient_checkpointing: false  # Disabled so E1 full fine-tuning naturally exceeds 4 GB VRAM on T4 (typically ~6-9 GB)
+  dataloader_num_workers: 2
+  # Learning rates tuned per fine-tuning regime (justified in report):
+  learning_rates:
+    E1: 5.0e-5                   # Full fine-tuning (all 258M params)
+    E2: 5.0e-5                   # Partial fine-tuning (Connector + LLM)
+    E3: 2.0e-4                   # LoRA (only low-rank adapters in LLM)
+    E4: 2.0e-4                   # QLoRA (4-bit NF4 LLM + LoRA adapters)
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  bias: "none"
+  # Regex strictly scopes LoRA to LLM (model.text_model) linear layers, keeping vision_model & connector 100% frozen.
+  target_modules_regex: '.*text_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+qlora:
+  load_in_4bit: true
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  # Skip vision_model, connector, and lm_head so ONLY the LLM is 4-bit quantized per Table 1.
+  skip_modules:
+    - "vision_model"
+    - "connector"
+    - "lm_head"
+
+evaluation:
+  max_new_tokens: 96
+  do_sample: false               # Deterministic greedy decoding for fair comparison
+  num_beams: 1
+  latency_warmup_samples: 5      # Warm-up passes excluded from average inference latency
+  qualitative_sample_indices: [0, 7, 15, 28, 42]
+
+constraints:
+  min_full_ft_vram_gb: 4.0       # Lab 2 Section 2: E1 full fine-tuning must exceed 4 GB VRAM
+  max_gpu_vram_gb: 16.0          # Google Colab NVIDIA T4 VRAM limit
+
+paths:
+  output_dir: "outputs"
+  results_dir: "results"

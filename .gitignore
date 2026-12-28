@@ -1,0 +1,33 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model checkpoints & large outputs
+outputs/
+checkpoints/
+wandb/
+*.safetensors
+*.bin
+*.pt
+*.zip
+
+# Results (keep directory placeholder, ignore large raw dumps unless tracked)
+results/*.json
+results/*.csv
+results/*.png
+results/predictions/
+
+# Jupyter & IDE
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
