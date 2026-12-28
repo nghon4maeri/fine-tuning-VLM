@@ -128,7 +128,7 @@ def test_generated_notebook_valid_syntax():
     import ast
     import nbformat
 
-    nb_path = REPO_ROOT / "notebooks" / "Lab2_Granite_Docling_Handwritten_OCR.ipynb"
+    nb_path = REPO_ROOT / "notebooks" / "granite_docling_handwritten_ocr.ipynb"
     assert nb_path.exists(), "Submission notebook was not generated."
     nb = nbformat.read(nb_path, as_version=4)
     assert len(nb.cells) >= 20

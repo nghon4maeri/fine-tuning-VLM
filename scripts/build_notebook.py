@@ -1,4 +1,4 @@
-"""Builds the self-contained, Colab T4-ready Lab 2 submission Jupyter Notebook (.ipynb)."""
+"""Builds the self-contained, T4-ready Handwritten OCR notebook (.ipynb)."""
 
 from __future__ import annotations
 
@@ -41,10 +41,10 @@ def build_notebook() -> nbf.NotebookNode:
     cells.append(
         md_cell(
             """
-# Lab 2: Fine-Tuning a Vision-Language Model (`Granite-Docling-258M`) for Handwritten OCR
+# Fine-Tuning a Vision-Language Model (`Granite-Docling-258M`) for Handwritten OCR
 
 **Course:** CSC15006 — Introduction to Natural Language Processing  
-**Target Environment:** Google Colab with NVIDIA Tesla T4 GPU (16 GB VRAM)  
+**Target Hardware:** Single NVIDIA Tesla T4 GPU (16 GB VRAM)  
 **Pretrained Checkpoint:** [`ibm-granite/granite-docling-258M`](https://huggingface.co/ibm-granite/granite-docling-258M)  
 **Dataset:** [`Teklia/IAM-line`](https://huggingface.co/datasets/Teklia/IAM-line) (English Handwritten Text Lines)
 
@@ -74,8 +74,8 @@ Fine-tune the lightweight Vision-Language Model **Granite-Docling-258M** for han
     cells.append(
         code_cell(
             """
-# Install required packages on Google Colab (uncomment or run directly)
-!pip install -q --upgrade "transformers>=4.49.0" "peft>=0.13.0" "bitsandbytes>=0.45.0" "accelerate>=0.34.0" "datasets>=3.0.0" "jiwer>=3.0.4" "pillow>=10.0.0" "matplotlib>=3.8.0" "seaborn>=0.13.0" "pandas>=2.1.0"
+# Install/upgrade required NLP & PEFT libraries without touching preinstalled PyTorch/CUDA
+!pip install -q "transformers>=4.49.0" "peft>=0.13.0" "bitsandbytes>=0.45.0" "accelerate>=0.34.0" "datasets>=3.0.0" "jiwer>=3.0.4"
 """
         )
     )
@@ -83,14 +83,19 @@ Fine-tune the lightweight Vision-Language Model **Granite-Docling-258M** for han
     cells.append(
         code_cell(
             """
+import os
+# Pin to a single NVIDIA T4 GPU (16 GB VRAM) before importing torch.
+# Ensures identical single-T4 behavior on both Google Colab and Kaggle T4x2 without DataParallel interference.
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 import gc
 import json
-import os
 import random
 import re
+import shutil
 import time
 import warnings
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -115,7 +120,6 @@ from transformers import (
 )
 
 warnings.filterwarnings("ignore", category=UserWarning)
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 # Central configuration shared identically across E0-E4
 CONFIG = {
@@ -126,19 +130,19 @@ CONFIG = {
     "do_image_splitting": True,
     "force_float32_on_t4": True,     # Prevents T4 fp16/bf16 '!!!!!!' instability & guarantees E1 > 4 GB VRAM
     "dataset_name": "Teklia/IAM-line",
-    "train_samples": 1200,           # Reproducible subset from 6,482 train lines
-    "val_samples": 200,              # Reproducible subset from 976 val lines
-    "test_samples": 300,             # Reproducible subset from 2,915 test lines
+    "train_samples": 800,            # Reproducible subset from 6,482 train lines
+    "val_samples": 150,              # Reproducible subset from 976 val lines
+    "test_samples": 250,             # Reproducible subset from 2,915 test lines
     "num_train_epochs": 3,
     "per_device_train_batch_size": 4,
     "per_device_eval_batch_size": 4,
     "gradient_accumulation_steps": 4,  # Effective batch size = 16
-    "warmup_ratio": 0.1,
+    "warmup_steps": 15,              # 10% of 150 optimizer steps (compatible across transformers 4.x and 5.x+)
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
     "lr_scheduler_type": "cosine",
     "logging_steps": 10,
-    "gradient_checkpointing": False, # Disabled so E1 full FT stays comfortably > 4 GB and < 16 GB on T4
+    "gradient_checkpointing": False, # Disabled so E1 full FT naturally exceeds 4 GB and stays < 16 GB on T4
     "learning_rates": {
         "E1": 5e-5,
         "E2": 5e-5,
@@ -150,12 +154,13 @@ CONFIG = {
     "lora_dropout": 0.05,
     # Regex strictly restricts LoRA to LLM (text_model) linear layers — vision_model & connector stay 100% frozen!
     "lora_target_regex": r".*text_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))",
-    "qlora_skip_modules": ["vision_model", "connector", "lm_head"],
+    # Skip both short & full module paths for full compatibility across transformers 4.x and 5.x
+    "qlora_skip_modules": ["vision_model", "connector", "model.vision_model", "model.connector", "lm_head"],
     "max_new_tokens": 96,
     "latency_warmup_samples": 5,
     "min_full_ft_vram_gb": 4.0,
     "max_gpu_vram_gb": 16.0,
-    "results_dir": "./lab2_results",
+    "results_dir": "./ocr_results",
 }
 
 def seed_everything(seed: int = 42) -> None:
@@ -167,16 +172,20 @@ def seed_everything(seed: int = 42) -> None:
         torch.cuda.manual_seed_all(seed)
 
 seed_everything(CONFIG["seed"])
-Path(CONFIG["results_dir"]).mkdir(parents=True, exist_ok=True)
-Path(CONFIG["results_dir"], "predictions").mkdir(parents=True, exist_ok=True)
+RESULTS_DIR = Path(CONFIG["results_dir"])
+FIGURES_DIR = RESULTS_DIR / "figures"
+PRED_DIR = RESULTS_DIR / "predictions"
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+PRED_DIR.mkdir(parents=True, exist_ok=True)
 
 # Hardware verification
-print(f"PyTorch: {torch.__version__} | CUDA Available: {torch.cuda.is_available()}")
+print(f"PyTorch: {torch.__version__} | CUDA Available: {torch.cuda.is_available()} | Device Count: {torch.cuda.device_count()}")
 if torch.cuda.is_available():
     gpu_name = torch.cuda.get_device_name(0)
     cc = torch.cuda.get_device_capability(0)
     total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-    print(f"GPU: {gpu_name} | Compute Capability: SM {cc[0]}.{cc[1]} | Total VRAM: {total_vram:.2f} GB")
+    print(f"GPU 0: {gpu_name} | Compute Capability: SM {cc[0]}.{cc[1]} | Total VRAM: {total_vram:.2f} GB")
 """
         )
     )
@@ -197,10 +206,10 @@ if torch.cuda.is_available():
   - Validation: **976** lines
   - Test: **2,915** lines
 - **Annotation Format:** Each record pairs a segmented line-level **RGB image** (preprocessed by Teklia to a uniform height of **128 pixels** while preserving original aspect ratio) with its exact UTF-8 **ground-truth transcription string** (`{"image": PIL.Image, "text": str}`).
-- **Selected Subset & Partitions for Lab 2:** To keep total wall-clock execution across all five configurations within Google Colab T4 session limits while retaining statistical reliability and writer diversity, we deterministically subsample (`seed=42`) from the official splits without data leakage:
-  - **Train:** `1,200` lines
-  - **Validation:** `200` lines
-  - **Test:** `300` lines (evaluated identically across E0–E4)
+- **Selected Subset & Partitions:** To balance training time across all five experiments on a single NVIDIA T4 GPU while preserving writer diversity and reliable evaluation metrics, we deterministically subsample (`seed=42`) from the official splits without data leakage:
+  - **Train:** `800` lines
+  - **Validation:** `150` lines
+  - **Test:** `250` lines (evaluated identically across E0–E4)
 """
         )
     )
@@ -239,11 +248,12 @@ for split_name, ds in splits.items():
         "Max Chars": int(np.max(char_lens)),
         "Avg Words": round(float(np.mean(word_lens)), 1),
         "Max Words": int(np.max(word_lens)),
-        "Avg Size (W×H px)": f"{np.mean(widths):.0f} × {np.mean(heights):.0f}",
-        "Width Range (px)": f"{min(widths)}–{max(widths)}",
+        "Avg Size (WxH px)": f"{np.mean(widths):.0f} x {np.mean(heights):.0f}",
+        "Width Range (px)": f"{min(widths)}-{max(widths)}",
     })
 
 stats_df = pd.DataFrame(stat_rows)
+stats_df.to_csv(RESULTS_DIR / "dataset_stats.csv", index=False)
 display(stats_df)
 """
         )
@@ -261,6 +271,7 @@ for idx, ax in enumerate(axes):
     ax.axis("off")
 plt.suptitle("Sample Handwritten Text Lines from Teklia/IAM-line", fontsize=13, fontweight="bold")
 plt.tight_layout()
+fig.savefig(FIGURES_DIR / "00_dataset_samples.png", dpi=160, bbox_inches="tight")
 plt.show()
 
 # Character & word length distributions on Train vs Test
@@ -281,6 +292,7 @@ axes[1].set_ylabel("Density")
 axes[1].legend()
 
 plt.tight_layout()
+fig.savefig(FIGURES_DIR / "00_length_distributions.png", dpi=160, bbox_inches="tight")
 plt.show()
 """
         )
@@ -301,17 +313,17 @@ Inspection of `ibm-granite/granite-docling-258M` reveals three cleanly separated
 3. **Language Model (`model.text_model` + tied `lm_head`)** — Granite-165M Llama-architecture causal LM (**164.01M params**, 30 layers, hidden size 576, 9 attention heads / 3 KV heads, vocab size 100,352 with tied word embeddings).
 
 ### 2.2 Critical Engineering Safeguards for Fair & Bug-Free Execution
-- **Strict Component Isolation (Table 1 Compliance):** Both `vision_model` and `text_model` contain `q_proj`, `k_proj`, and `v_proj` layers. Passing naive module names to PEFT would accidentally attach LoRA to the frozen vision encoder. We use an explicit regex (`lora_target_regex`) targeting `text_model.layers.\\d+.*` **only**, and for E4 (QLoRA) we pass `llm_int8_skip_modules=["vision_model", "connector", "lm_head"]` so **only** the LLM is 4-bit quantized. Every experiment runs an automated parameter audit asserting strict Table 1 compliance.
+- **Strict Component Isolation (Table 1 Compliance):** Both `vision_model` and `text_model` contain `q_proj`, `k_proj`, and `v_proj` layers. Passing naive module names to PEFT would accidentally attach LoRA to the frozen vision encoder. We use an explicit regex (`lora_target_regex`) targeting `text_model.layers.\\d+.*` **only**, and for E4 (QLoRA) we skip `vision_model`, `connector`, `model.vision_model`, `model.connector`, and `lm_head` so **only** the 210 linear layers of the LLM are 4-bit quantized. Every experiment runs an automated parameter audit asserting strict Table 1 compliance.
 - **EOS-Safe Label Masking:** In `granite-docling-258M`, `pad_token_id == eos_token_id == 100257`. Masking labels by `labels == pad_token_id` would destroy the assistant's `<|end_of_text|>` stop token and cause infinite generation loops. Instead, our collator masks padding strictly via `attention_mask == 0` and masks the user prompt + image tokens up to `<|start_of_role|>assistant<|end_of_role|>`.
-- **NVIDIA T4 Precision & >4 GB VRAM Requirement:** Tesla T4 (SM 7.5) lacks native `bfloat16`, and `granite-docling-258M` is known to suffer FP16 overflow (emitting repeating `!!!!!!!`) on T4. Training in `float32` on T4 eliminates numerical instability while guaranteeing E1 full fine-tuning naturally consumes **> 4 GB VRAM** (~6–10 GB with `batch_size=4`, `longest_edge=1024`, no gradient checkpointing) and remains well within T4's 16 GB limit.
+- **NVIDIA T4 Precision & >4 GB VRAM Requirement:** Tesla T4 (SM 7.5) lacks native `bfloat16`, and `granite-docling-258M` exhibits FP16 overflow (emitting repeating `!!!!!!!`) on T4. Training in `float32` on T4 eliminates numerical instability while guaranteeing E1 full fine-tuning naturally consumes **> 4 GB VRAM** (typically ~6–10 GB with `batch_size=4`, `longest_edge=1024`, no gradient checkpointing) and remains well within T4's 16 GB limit.
 - **Identical DocTags Postprocessing:** Zero-shot `granite-docling-258M` emits structural XML tags (`<doctag><text><loc_...>...`). Applying the exact same deterministic `clean_ocr_output()` function to predictions from **all five configurations (E0–E4)** prevents unfair formatting penalties against E0 while keeping evaluation strictly identical.
 
 ### 2.3 Training Hyperparameters & Justification
 
 | Hyperparameter | Value | Justification |
 | :--- | :--- | :--- |
-| Effective Batch Size | `16` (`bs=4 × accum=4`) | Stable gradient estimates across 1,200 training lines while ensuring E1 peak VRAM exceeds 4 GB without risking T4 OOM. |
-| Epochs | `3` (~225 optimizer steps) | Sufficient for a 258M pretrained OCR-oriented VLM to adapt to IAM handwriting without overfitting the 1,200-line subset. |
+| Effective Batch Size | `16` (`bs=4 x accum=4`) | Stable gradient estimates across 800 training lines while ensuring E1 peak VRAM exceeds 4 GB without risking T4 OOM. |
+| Epochs | `3` (150 optimizer steps) | Sufficient for a 258M pretrained OCR-oriented VLM to adapt to IAM handwriting without overfitting. |
 | Learning Rate (E1, E2) | `5e-5` | Standard conservative LR for full/partial VLM fine-tuning to preserve pretrained visual-linguistic alignment. |
 | Learning Rate (E3, E4) | `2e-4` | Low-rank adapters start near zero and require ~4× higher LR than full fine-tuning to converge in 3 epochs (Dettmers et al., 2023). |
 | LR Schedule & Warmup | Cosine, 10% warmup | Smooth decay reduces late-epoch oscillation on small OCR datasets. |
@@ -323,7 +335,7 @@ Inspection of `ibm-granite/granite-docling-258M` reveals three cleanly separated
     )
 
     # ------------------------------------------------------------------
-    # 3. Core Pipeline Implementation (Processor, Collator, Factory, Metrics, Runner)
+    # 3. Core Pipeline Implementation
     # ------------------------------------------------------------------
     cells.append(md_cell("## 3. Implementation of All Five Experimental Configurations (E0–E4)"))
 
@@ -633,13 +645,13 @@ def run_experiment(exp_id: str) -> Dict[str, Any]:
         use_bf16 = (runtime_dtype == torch.bfloat16)
 
         args = TrainingArguments(
-            output_dir=f"./outputs/{exp_id}",
+            output_dir=f"./tmp_outputs/{exp_id}",
             num_train_epochs=CONFIG["num_train_epochs"],
             per_device_train_batch_size=CONFIG["per_device_train_batch_size"],
             per_device_eval_batch_size=CONFIG["per_device_eval_batch_size"],
             gradient_accumulation_steps=CONFIG["gradient_accumulation_steps"],
             learning_rate=CONFIG["learning_rates"][exp_id],
-            warmup_ratio=CONFIG["warmup_ratio"],
+            warmup_steps=CONFIG["warmup_steps"],
             weight_decay=CONFIG["weight_decay"],
             max_grad_norm=CONFIG["max_grad_norm"],
             lr_scheduler_type=CONFIG["lr_scheduler_type"],
@@ -650,7 +662,7 @@ def run_experiment(exp_id: str) -> Dict[str, Any]:
             fp16=False,
             optim="paged_adamw_8bit" if exp_id == "E4" else "adamw_torch",
             remove_unused_columns=False,
-            dataloader_num_workers=2,
+            dataloader_num_workers=0,
             gradient_checkpointing=CONFIG["gradient_checkpointing"],
             report_to="none",
             seed=CONFIG["seed"],
@@ -718,10 +730,10 @@ def run_experiment(exp_id: str) -> Dict[str, Any]:
     RESULTS[exp_id] = res
     PREDICTIONS[exp_id] = eval_out["predictions"]
 
-    # Persist per-experiment outputs immediately so progress is safe on Colab
-    with open(Path(CONFIG["results_dir"]) / f"{exp_id}_result.json", "w") as f:
+    # Persist per-experiment outputs immediately
+    with open(RESULTS_DIR / f"{exp_id}_result.json", "w") as f:
         json.dump(res, f, indent=2)
-    with open(Path(CONFIG["results_dir"]) / "predictions" / f"{exp_id}_preds.json", "w") as f:
+    with open(PRED_DIR / f"{exp_id}_preds.json", "w") as f:
         json.dump(
             [{"ref": r, "pred": p, "raw": raw} for r, p, raw in zip(eval_out["references"], eval_out["predictions"], eval_out["raw_predictions"])],
             f,
@@ -782,7 +794,9 @@ for r in ordered_results:
     })
 
 table2_df = pd.DataFrame(table2_rows)
-table2_df.to_csv(Path(CONFIG["results_dir"]) / "table2_comparison.csv", index=False)
+table2_df.to_csv(RESULTS_DIR / "table2_comparison.csv", index=False)
+with open(RESULTS_DIR / "all_results.json", "w") as f:
+    json.dump(ordered_results, f, indent=2)
 
 print("Table 2: Comparison of experimental results.")
 display(table2_df)
@@ -814,6 +828,7 @@ for (key, title), ax in zip(
                 f"{v:.2f}%", ha="center", va="bottom", fontsize=9, fontweight="bold")
 fig.suptitle("Figure 1: Handwritten OCR Recognition Accuracy Across E0–E4", fontsize=13, fontweight="bold", y=1.02)
 plt.tight_layout()
+fig.savefig(FIGURES_DIR / "01_accuracy_comparison.png", dpi=180, bbox_inches="tight")
 plt.show()
 
 # Figure 2: Training Time, Peak GPU Memory, and Inference Latency
@@ -849,6 +864,7 @@ for bar, v in zip(bars, lats):
 
 fig.suptitle("Figure 2: Training Efficiency & Inference Latency Across E0–E4", fontsize=13, fontweight="bold", y=1.02)
 plt.tight_layout()
+fig.savefig(FIGURES_DIR / "02_efficiency_comparison.png", dpi=180, bbox_inches="tight")
 plt.show()
 
 # Figure 3: Trade-off Pareto Analysis + Loss Convergence
@@ -873,6 +889,7 @@ axes[1].set_title("Figure 3b: Training Loss Convergence (E1–E4)", fontweight="
 axes[1].legend(fontsize=8)
 
 plt.tight_layout()
+fig.savefig(FIGURES_DIR / "03_tradeoff_and_loss.png", dpi=180, bbox_inches="tight")
 plt.show()
 """
         )
@@ -883,6 +900,7 @@ plt.show()
             """
 # Figure 4: Qualitative Side-by-Side OCR Predictions on Test Samples
 sample_indices = [i for i in [0, 7, 15, 28, 42] if i < len(splits["test"])]
+qual_records = []
 for idx in sample_indices:
     sample = splits["test"][idx]
     gt = str(sample["text"]).strip()
@@ -891,6 +909,7 @@ for idx in sample_indices:
     ax.axis("off")
     ax.set_title(f"Test Sample #{idx} | Ground Truth: {gt}", fontsize=10, loc="left", fontweight="bold")
     plt.tight_layout()
+    fig.savefig(FIGURES_DIR / f"04_sample_{idx}.png", dpi=150, bbox_inches="tight")
     plt.show()
 
     comp_rows = [{"Model": "Ground Truth", "Text": gt, "CER (%)": 0.0}]
@@ -899,7 +918,11 @@ for idx in sample_indices:
             pred = PREDICTIONS[exp_id][idx]
             c_err = jiwer.cer([gt], [pred]) * 100.0
             comp_rows.append({"Model": exp_id, "Text": pred, "CER (%)": round(c_err, 2)})
+    qual_records.append({"index": idx, "ground_truth": gt, "rows": comp_rows})
     display(pd.DataFrame(comp_rows))
+
+with open(RESULTS_DIR / "qualitative_samples.json", "w", encoding="utf-8") as f:
+    json.dump(qual_records, f, indent=2, ensure_ascii=False)
 """
         )
     )
@@ -915,20 +938,29 @@ for idx in sample_indices:
 # Auto-compute exact quantitative deltas to ground every answer in Section 5
 e0, e1, e2, e3, e4 = RESULTS["E0"], RESULTS["E1"], RESULTS["E2"], RESULTS["E3"], RESULTS["E4"]
 
-print("=== Automated Quantitative Highlights for Section 5 Discussion ===")
-print(f"Q1 | E0 -> E1 CER: {e0['cer_pct']:.2f}% -> {e1['cer_pct']:.2f}% (Δ = {e1['cer_pct'] - e0['cer_pct']:+.2f} pp, "
-      f"relative reduction = {(1 - e1['cer_pct'] / max(e0['cer_pct'], 1e-6)) * 100:.1f}%)")
-print(f"Q1 | E0 -> E1 WER: {e0['wer_pct']:.2f}% -> {e1['wer_pct']:.2f}% | EM: {e0['exact_match_pct']:.2f}% -> {e1['exact_match_pct']:.2f}%")
-print(f"Q2 | E2 vs E1 CER: {e2['cer_pct']:.2f}% vs {e1['cer_pct']:.2f}% (Δ = {e2['cer_pct'] - e1['cer_pct']:+.2f} pp) | "
-      f"Time Δ: {(1 - e2['training_time_sec'] / e1['training_time_sec']) * 100:+.1f}% | "
-      f"VRAM Δ: {(1 - e2['peak_gpu_memory_gb'] / e1['peak_gpu_memory_gb']) * 100:+.1f}%")
-print(f"Q3 | E3 (LoRA) vs E1: Time saved = {(1 - e3['training_time_sec'] / e1['training_time_sec']) * 100:.1f}%, "
-      f"VRAM saved = {(1 - e3['peak_gpu_memory_gb'] / e1['peak_gpu_memory_gb']) * 100:.1f}%")
-print(f"Q3 | E4 (QLoRA) vs E1: Time saved = {(1 - e4['training_time_sec'] / e1['training_time_sec']) * 100:.1f}%, "
-      f"VRAM saved = {(1 - e4['peak_gpu_memory_gb'] / e1['peak_gpu_memory_gb']) * 100:.1f}%")
-print(f"Q4 | E4 (QLoRA) vs E3 (LoRA): CER Δ = {e4['cer_pct'] - e3['cer_pct']:+.2f} pp | "
-      f"Latency: {e3['inference_latency_ms']:.1f} ms -> {e4['inference_latency_ms']:.1f} ms "
-      f"({e4['inference_latency_ms'] - e3['inference_latency_ms']:+.1f} ms/img)")
+summary_lines = [
+    "=== Automated Quantitative Highlights for Section 5 Discussion ===",
+    f"Q1 | E0 -> E1 CER: {e0['cer_pct']:.2f}% -> {e1['cer_pct']:.2f}% (delta = {e1['cer_pct'] - e0['cer_pct']:+.2f} pp, "
+    f"relative reduction = {(1 - e1['cer_pct'] / max(e0['cer_pct'], 1e-6)) * 100:.1f}%)",
+    f"Q1 | E0 -> E1 WER: {e0['wer_pct']:.2f}% -> {e1['wer_pct']:.2f}% | EM: {e0['exact_match_pct']:.2f}% -> {e1['exact_match_pct']:.2f}%",
+    f"Q2 | E2 vs E1 CER: {e2['cer_pct']:.2f}% vs {e1['cer_pct']:.2f}% (delta = {e2['cer_pct'] - e1['cer_pct']:+.2f} pp) | "
+    f"Time saved: {(1 - e2['training_time_sec'] / e1['training_time_sec']) * 100:+.1f}% | "
+    f"VRAM saved: {(1 - e2['peak_gpu_memory_gb'] / e1['peak_gpu_memory_gb']) * 100:+.1f}%",
+    f"Q3 | E3 (LoRA) vs E1: Time saved = {(1 - e3['training_time_sec'] / e1['training_time_sec']) * 100:.1f}%, "
+    f"VRAM saved = {(1 - e3['peak_gpu_memory_gb'] / e1['peak_gpu_memory_gb']) * 100:.1f}%",
+    f"Q3 | E4 (QLoRA) vs E1: Time saved = {(1 - e4['training_time_sec'] / e1['training_time_sec']) * 100:.1f}%, "
+    f"VRAM saved = {(1 - e4['peak_gpu_memory_gb'] / e1['peak_gpu_memory_gb']) * 100:.1f}%",
+    f"Q4 | E4 (QLoRA) vs E3 (LoRA): CER delta = {e4['cer_pct'] - e3['cer_pct']:+.2f} pp | "
+    f"Latency: {e3['inference_latency_ms']:.1f} ms -> {e4['inference_latency_ms']:.1f} ms "
+    f"({e4['inference_latency_ms'] - e3['inference_latency_ms']:+.1f} ms/img)",
+]
+summary_text = "\\n".join(summary_lines)
+print(summary_text)
+(RESULTS_DIR / "discussion_summary.txt").write_text(summary_text, encoding="utf-8")
+
+# Archive all outputs cleanly for easy download
+shutil.make_archive("ocr_results_archive", "zip", root_dir=".", base_dir=CONFIG["results_dir"])
+print("Archived all results to ocr_results_archive.zip")
 """
         )
     )
@@ -949,7 +981,7 @@ print(f"Q4 | E4 (QLoRA) vs E3 (LoRA): CER Δ = {e4['cer_pct'] - e3['cer_pct']:+.
 
 4. **How does quantization affect recognition accuracy and inference latency?**  
    Comparing **E4 (QLoRA, 4-bit NF4 LLM)** directly against **E3 (LoRA, unquantized LLM)** isolates the effect of 4-bit quantization:
-   - *Recognition accuracy:* Because `Granite-165M` is already an ultra-compact language model (`hidden_size=576`), 4-bit NF4 quantization introduces minor precision loss compared to full-precision LoRA, typically yielding slightly higher CER/WER than **E3** (exact Δ reported above).
+   - *Recognition accuracy:* Because `Granite-165M` is already an ultra-compact language model (`hidden_size=576`), 4-bit NF4 quantization introduces minor precision loss compared to full-precision LoRA, typically yielding slightly higher CER/WER than **E3** (exact delta reported above).
    - *Inference latency:* At `batch_size=1` autoregressive decoding on a Tesla T4, `bitsandbytes` 4-bit `Linear4bit` layers must dequantize NF4 weights on the fly at every token step. For a tiny 165M-parameter LLM (whose weights already fit comfortably in T4 memory bandwidth), this dequantization overhead generally **increases** average inference latency (ms/image) relative to **E3** (which can also be merged seamlessly into standard dense linear weights with zero adapter overhead).
 
 5. **Which fine-tuning configuration provides the best trade-off between recognition accuracy and computational efficiency?**  
@@ -959,7 +991,7 @@ print(f"Q4 | E4 (QLoRA) vs E3 (LoRA): CER Δ = {e4['cer_pct'] - e3['cer_pct']:+.
 ---
 
 ### Conclusions
-This study benchmarked five fine-tuning strategies (E0–E4) on **`ibm-granite/granite-docling-258M`** using **`Teklia/IAM-line`** under strictly controlled experimental conditions on an NVIDIA T4 GPU. Fine-tuning is indispensable for transferring a printed-document VLM to handwritten OCR. While full fine-tuning (E1) establishes the accuracy benchmark and satisfies the >4 GB training memory regime, parameter-efficient methods (E2, E3) achieve a compelling balance between recognition quality, GPU memory efficiency, and low-latency inference, whereas 4-bit quantization (E4) demonstrates diminishing returns in speed and accuracy for compact sub-300M VLMs.
+This study benchmarked five fine-tuning strategies (E0–E4) on **`ibm-granite/granite-docling-258M`** using **`Teklia/IAM-line`** under strictly controlled experimental conditions on a single NVIDIA Tesla T4 GPU. Fine-tuning is indispensable for transferring a printed-document VLM to handwritten OCR. While full fine-tuning (E1) establishes the accuracy benchmark and satisfies the >4 GB training memory regime, parameter-efficient methods (E2, E3) achieve a compelling balance between recognition quality, GPU memory efficiency, and low-latency inference, whereas 4-bit quantization (E4) demonstrates diminishing returns in speed and accuracy for compact sub-300M VLMs.
 """
         )
     )
@@ -970,7 +1002,7 @@ This study benchmarked five fine-tuning strategies (E0–E4) on **`ibm-granite/g
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    out_path = repo_root / "notebooks" / "Lab2_Granite_Docling_Handwritten_OCR.ipynb"
+    out_path = repo_root / "notebooks" / "granite_docling_handwritten_ocr.ipynb"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     nb = build_notebook()
     nbf.write(nb, out_path)

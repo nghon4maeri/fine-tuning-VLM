@@ -76,7 +76,13 @@ class QLoraConfigSpec:
     bnb_4bit_quant_type: str = "nf4"
     bnb_4bit_use_double_quant: bool = True
     skip_modules: List[str] = field(
-        default_factory=lambda: ["vision_model", "connector", "lm_head"]
+        default_factory=lambda: [
+            "vision_model",
+            "connector",
+            "model.vision_model",
+            "model.connector",
+            "lm_head",
+        ]
     )
 
 

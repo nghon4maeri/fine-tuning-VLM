@@ -16,9 +16,9 @@ model:
 
 dataset:
   name: "Teklia/IAM-line"
-  train_samples: 1200            # Reproducible subset from 6,482 train lines (set null for full split)
-  val_samples: 200               # Reproducible subset from 976 validation lines
-  test_samples: 300              # Reproducible subset from 2,915 test lines
+  train_samples: 800             # Reproducible subset from 6,482 train lines (set null for full split)
+  val_samples: 150               # Reproducible subset from 976 validation lines
+  test_samples: 250              # Reproducible subset from 2,915 test lines
   max_label_length: 128
 
 training:
@@ -54,10 +54,12 @@ qlora:
   load_in_4bit: true
   bnb_4bit_quant_type: "nf4"
   bnb_4bit_use_double_quant: true
-  # Skip vision_model, connector, and lm_head so ONLY the LLM is 4-bit quantized per Table 1.
+  # Skip vision_model, connector, and lm_head (both short & full module paths for transformers 4.x/5.x)
   skip_modules:
     - "vision_model"
     - "connector"
+    - "model.vision_model"
+    - "model.connector"
     - "lm_head"
 
 evaluation:

@@ -13,6 +13,8 @@ env/
 # Model checkpoints & large outputs
 outputs/
 checkpoints/
+kaggle_staging/
+kaggle_downloads/
 wandb/
 *.safetensors
 *.bin

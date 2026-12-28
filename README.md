@@ -1,4 +1,4 @@
-# Lab 2 — Fine-Tuning `Granite-Docling-258M` for Handwritten OCR
+# Fine-Tuning `Granite-Docling-258M` for Handwritten OCR
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)
@@ -53,44 +53,13 @@ All five configurations share the exact same pretrained checkpoint (`ibm-granite
 
 ---
 
-## 4. Repository Structure
-
-```text
-Lab2/
-├── README.md
-├── requirements.txt
-├── .gitignore
-├── configs/
-│   └── experiment_config.yaml        # Central configuration for dataset, model, E0–E4 & evaluation
-├── notebooks/
-│   └── Lab2_Granite_Docling_Handwritten_OCR.ipynb  # Self-contained Colab T4 submission notebook
-├── src/
-│   ├── __init__.py
-│   ├── config.py                     # YAML config loader and typed dataclasses
-│   ├── dataset.py                    # Teklia/IAM-line loader, deterministic splits, EDA & VLM collator
-│   ├── model_factory.py              # Builders for E0–E4 + automated parameter-freezing audit
-│   ├── metrics.py                    # CER, WER, Exact Match, DocTags cleaner, latency benchmark
-│   ├── trainer.py                    # Unified training/eval loop with isolated peak VRAM tracking
-│   └── visualization.py              # Table 2 renderer + matplotlib comparison & trade-off plots
-├── scripts/
-│   ├── run_experiments.py            # CLI entrypoint to run all or selected experiments (E0–E4)
-│   ├── build_notebook.py             # Generates/syncs the self-contained submission notebook
-│   └── package_submission.py         # Packages the executed notebook into submission .zip
-├── tests/
-│   └── test_pipeline.py              # Unit tests for freezing masks, LoRA isolation, collator & metrics
-└── results/
-    └── .gitkeep
-```
-
----
-
-## 5. Quick Start
+## 4. Quick Start
 
 ### Option A — Google Colab (NVIDIA T4 16 GB, Recommended for Submission)
 
-1. Open [Google Colab](https://colab.research.google.com/) and upload `notebooks/Lab2_Granite_Docling_Handwritten_OCR.ipynb`.
+1. Open [Google Colab](https://colab.research.google.com/) (or Kaggle) and upload `notebooks/granite_docling_handwritten_ocr.ipynb`.
 2. Go to **Runtime → Change runtime type → T4 GPU**.
-3. Click **Runtime → Run all** (estimated total runtime for E0–E4 on 1,200/200/300 subset: ~25–40 minutes on T4).
+3. Click **Runtime → Run all** (estimated total runtime for E0–E4 on 800/150/250 subset: ~45–60 minutes on T4).
 4. Inspect the generated **Table 2**, comparison charts, and data-driven discussion summary, then download the executed `.ipynb` and zip it for submission (or run `python scripts/package_submission.py --notebook path/to/executed.ipynb`).
 
 ### Option B — Local CLI Execution

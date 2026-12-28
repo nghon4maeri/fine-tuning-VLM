@@ -17,13 +17,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--notebook",
         type=str,
-        default=str(repo_root / "notebooks" / "Lab2_Granite_Docling_Handwritten_OCR.ipynb"),
+        default=str(repo_root / "notebooks" / "granite_docling_handwritten_ocr.ipynb"),
         help="Path to the .ipynb notebook to package.",
     )
     parser.add_argument(
         "--output",
         type=str,
-        default=str(repo_root / "Lab2_Submission.zip"),
+        default=str(repo_root / "granite_docling_handwritten_ocr_submission.zip"),
         help="Destination zip file path.",
     )
     return parser.parse_args()
