@@ -21,7 +21,7 @@ class ModelConfig:
     do_image_splitting: bool = True
     dtype_policy: str = "auto_t4_safe"
     force_float32_on_t4: bool = True
-    attn_implementation: str = "eager"
+    attn_implementation: str = "sdpa"
 
 
 @dataclass
@@ -36,9 +36,9 @@ class DatasetConfig:
 @dataclass
 class TrainingConfig:
     num_train_epochs: int = 3
-    per_device_train_batch_size: int = 4
-    per_device_eval_batch_size: int = 4
-    gradient_accumulation_steps: int = 4
+    per_device_train_batch_size: int = 2
+    per_device_eval_batch_size: int = 2
+    gradient_accumulation_steps: int = 8
     warmup_ratio: float = 0.1
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0

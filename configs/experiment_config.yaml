@@ -12,7 +12,7 @@ model:
   # and guarantees E1 full fine-tuning exceeds the >4 GB VRAM requirement while staying safely <16 GB.
   dtype_policy: "auto_t4_safe"   # Uses float32 on pre-Ampere GPUs (e.g. T4), bfloat16 on Ampere+ if desired or forced float32
   force_float32_on_t4: true
-  attn_implementation: "eager"
+  attn_implementation: "sdpa"
 
 dataset:
   name: "Teklia/IAM-line"
@@ -23,9 +23,9 @@ dataset:
 
 training:
   num_train_epochs: 3
-  per_device_train_batch_size: 4
-  per_device_eval_batch_size: 4
-  gradient_accumulation_steps: 4 # Effective batch size = 16 across all experiments
+  per_device_train_batch_size: 2
+  per_device_eval_batch_size: 2
+  gradient_accumulation_steps: 8 # Effective batch size = 16 across all experiments
   warmup_ratio: 0.1
   weight_decay: 0.01
   max_grad_norm: 1.0

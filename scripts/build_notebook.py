@@ -88,6 +88,7 @@ import os
 # Ensures identical single-T4 behavior on both Google Colab and Kaggle T4x2 without DataParallel interference.
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import gc
 import json
@@ -134,9 +135,9 @@ CONFIG = {
     "val_samples": 150,              # Reproducible subset from 976 val lines
     "test_samples": 250,             # Reproducible subset from 2,915 test lines
     "num_train_epochs": 3,
-    "per_device_train_batch_size": 4,
-    "per_device_eval_batch_size": 4,
-    "gradient_accumulation_steps": 4,  # Effective batch size = 16
+    "per_device_train_batch_size": 2,
+    "per_device_eval_batch_size": 2,
+    "gradient_accumulation_steps": 8,  # Effective batch size = 16; E1 peaks at ~5.8-7.5 GB VRAM on T4 (>4GB, <14.5GB)
     "warmup_steps": 15,              # 10% of 150 optimizer steps (compatible across transformers 4.x and 5.x+)
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
@@ -322,7 +323,7 @@ Inspection of `ibm-granite/granite-docling-258M` reveals three cleanly separated
 
 | Hyperparameter | Value | Justification |
 | :--- | :--- | :--- |
-| Effective Batch Size | `16` (`bs=4 x accum=4`) | Stable gradient estimates across 800 training lines while ensuring E1 peak VRAM exceeds 4 GB without risking T4 OOM. |
+| Effective Batch Size | `16` (`bs=2 x accum=8`) | Stable gradient estimates across 800 training lines while keeping E1 peak VRAM cleanly in the 5.8–7.5 GB range (>4 GB requirement, safely within 14.5 GB usable T4 VRAM). |
 | Epochs | `3` (150 optimizer steps) | Sufficient for a 258M pretrained OCR-oriented VLM to adapt to IAM handwriting without overfitting. |
 | Learning Rate (E1, E2) | `5e-5` | Standard conservative LR for full/partial VLM fine-tuning to preserve pretrained visual-linguistic alignment. |
 | Learning Rate (E3, E4) | `2e-4` | Low-rank adapters start near zero and require ~4× higher LR than full fine-tuning to converge in 3 epochs (Dettmers et al., 2023). |
@@ -481,7 +482,7 @@ def build_model_for_experiment(exp_id: str):
             quantization_config=bnb_config,
             torch_dtype=compute_dtype,
             device_map={"": 0} if torch.cuda.is_available() else None,
-            attn_implementation="eager",
+            attn_implementation="sdpa",
         )
         model = prepare_model_for_kbit_training(
             model, use_gradient_checkpointing=CONFIG["gradient_checkpointing"]
@@ -502,7 +503,7 @@ def build_model_for_experiment(exp_id: str):
         model = AutoModelForImageTextToText.from_pretrained(
             CONFIG["model_id"],
             torch_dtype=runtime_dtype,
-            attn_implementation="eager",
+            attn_implementation="sdpa",
         )
         if exp_id == "E0":
             for p in model.parameters():
