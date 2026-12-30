@@ -74,8 +74,20 @@ Fine-tune the lightweight Vision-Language Model **Granite-Docling-258M** for han
     cells.append(
         code_cell(
             """
-# Install/upgrade required NLP & PEFT libraries without touching preinstalled PyTorch/CUDA
-!pip install -q "transformers>=4.49.0" "peft>=0.13.0" "bitsandbytes>=0.45.0" "accelerate>=0.34.0" "datasets>=3.0.0" "jiwer>=3.0.4"
+# Environment preparation (Kaggle / Colab). The preinstalled PyTorch + CUDA stack is left untouched.
+#  - Remove the outdated preinstalled `torchao` (0.10.x): recent PEFT versions reject it and crash while injecting LoRA layers.
+#  - Upgrade bitsandbytes so its NF4 / 8-bit CUDA kernels match the runtime CUDA version (needed by E4 QLoRA).
+import os, subprocess, sys
+
+if os.environ.get("OCR_SMOKE_TEST") != "1":
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"], check=False)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "bitsandbytes>=0.48.0"], check=True)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q",
+         "transformers>=4.56.0", "peft>=0.13.0", "accelerate>=0.34.0", "datasets>=3.0.0", "jiwer>=3.0.4"],
+        check=True,
+    )
+print("Environment ready.")
 """
         )
     )
@@ -129,7 +141,7 @@ CONFIG = {
     "prompt": "Convert this page to docling.",
     "image_longest_edge": 1024,      # Preserves cursive line legibility while fitting cleanly on T4 (16 GB)
     "do_image_splitting": True,
-    "force_float32_on_t4": True,     # Prevents T4 fp16/bf16 '!!!!!!' instability & guarantees E1 > 4 GB VRAM
+    "force_float32": True,           # float32 everywhere: avoids the T4 fp16/bf16 '!!!!!!' instability & keeps E1 > 4 GB VRAM
     "dataset_name": "Teklia/IAM-line",
     "train_samples": 800,            # Reproducible subset from 6,482 train lines
     "val_samples": 150,              # Reproducible subset from 976 val lines
@@ -137,7 +149,7 @@ CONFIG = {
     "num_train_epochs": 3,
     "per_device_train_batch_size": 2,
     "per_device_eval_batch_size": 2,
-    "gradient_accumulation_steps": 8,  # Effective batch size = 16; E1 peaks at ~5.8-7.5 GB VRAM on T4 (>4GB, <14.5GB)
+    "gradient_accumulation_steps": 8,  # Effective batch size = 16; E1 peaks at ~9 GB VRAM on T4 (>4 GB, <14.5 GB)
     "warmup_steps": 15,              # 10% of 150 optimizer steps (compatible across transformers 4.x and 5.x+)
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
@@ -164,6 +176,16 @@ CONFIG = {
     "results_dir": "./ocr_results",
 }
 
+# Optional tiny configuration used only for local end-to-end validation of every cell (never set on Kaggle/Colab)
+if os.environ.get("OCR_SMOKE_TEST") == "1":
+    CONFIG.update({
+        "train_samples": 16, "val_samples": 4, "test_samples": 8, "num_train_epochs": 1,
+        "per_device_train_batch_size": 1, "per_device_eval_batch_size": 1, "gradient_accumulation_steps": 2,
+        "warmup_steps": 1, "logging_steps": 1, "image_longest_edge": 512,
+        "latency_warmup_samples": 1, "max_new_tokens": 32, "min_full_ft_vram_gb": 0.0,
+    })
+    print("[SMOKE TEST MODE] Tiny configuration enabled for local validation.")
+
 def seed_everything(seed: int = 42) -> None:
     random.seed(seed)
     os.environ["PYTHONHASHSEED"] = str(seed)
@@ -187,6 +209,37 @@ if torch.cuda.is_available():
     cc = torch.cuda.get_device_capability(0)
     total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     print(f"GPU 0: {gpu_name} | Compute Capability: SM {cc[0]}.{cc[1]} | Total VRAM: {total_vram:.2f} GB")
+"""
+        )
+    )
+
+    cells.append(
+        code_cell(
+            """
+# Preflight check (< 1 min): fail fast if the runtime cannot run LoRA (E3) or NF4 QLoRA + paged 8-bit AdamW (E4)
+import accelerate, bitsandbytes as bnb, datasets, peft, transformers
+
+print(
+    f"transformers {transformers.__version__} | peft {peft.__version__} | bitsandbytes {bnb.__version__} | "
+    f"accelerate {accelerate.__version__} | datasets {datasets.__version__}"
+)
+
+_probe = nn.Sequential(nn.Linear(256, 256), nn.ReLU(), nn.Linear(256, 256))
+_probe = get_peft_model(_probe, LoraConfig(r=4, lora_alpha=8, target_modules=["0", "2"]))
+assert sum(p.numel() for p in _probe.parameters() if p.requires_grad) > 0
+del _probe
+
+if torch.cuda.is_available():
+    _q = bnb.nn.Linear4bit(256, 256, bias=False, compute_dtype=torch.float32, quant_type="nf4").cuda()
+    assert torch.isfinite(_q(torch.randn(2, 256, device="cuda"))).all()
+    _lin = nn.Linear(256, 256).cuda()
+    _opt = bnb.optim.PagedAdamW8bit(_lin.parameters(), lr=1e-3)
+    _lin(torch.randn(4, 256, device="cuda")).sum().backward()
+    _opt.step()
+    del _q, _lin, _opt
+    torch.cuda.empty_cache()
+
+print("[PREFLIGHT OK] PEFT LoRA injection, bitsandbytes NF4 Linear4bit and PagedAdamW8bit all work on this runtime.")
 """
         )
     )
@@ -316,14 +369,14 @@ Inspection of `ibm-granite/granite-docling-258M` reveals three cleanly separated
 ### 2.2 Critical Engineering Safeguards for Fair & Bug-Free Execution
 - **Strict Component Isolation (Table 1 Compliance):** Both `vision_model` and `text_model` contain `q_proj`, `k_proj`, and `v_proj` layers. Passing naive module names to PEFT would accidentally attach LoRA to the frozen vision encoder. We use an explicit regex (`lora_target_regex`) targeting `text_model.layers.\\d+.*` **only**, and for E4 (QLoRA) we skip `vision_model`, `connector`, `model.vision_model`, `model.connector`, and `lm_head` so **only** the 210 linear layers of the LLM are 4-bit quantized. Every experiment runs an automated parameter audit asserting strict Table 1 compliance.
 - **EOS-Safe Label Masking:** In `granite-docling-258M`, `pad_token_id == eos_token_id == 100257`. Masking labels by `labels == pad_token_id` would destroy the assistant's `<|end_of_text|>` stop token and cause infinite generation loops. Instead, our collator masks padding strictly via `attention_mask == 0` and masks the user prompt + image tokens up to `<|start_of_role|>assistant<|end_of_role|>`.
-- **NVIDIA T4 Precision & >4 GB VRAM Requirement:** Tesla T4 (SM 7.5) lacks native `bfloat16`, and `granite-docling-258M` exhibits FP16 overflow (emitting repeating `!!!!!!!`) on T4. Training in `float32` on T4 eliminates numerical instability while guaranteeing E1 full fine-tuning naturally consumes **> 4 GB VRAM** (typically ~6–10 GB with `batch_size=4`, `longest_edge=1024`, no gradient checkpointing) and remains well within T4's 16 GB limit.
+- **NVIDIA T4 Precision & >4 GB VRAM Requirement:** Tesla T4 (SM 7.5) lacks native `bfloat16`, and `granite-docling-258M` exhibits FP16 overflow (emitting repeating `!!!!!!!`) on T4. All experiments therefore run in `float32` (E4 uses NF4 storage with `float32` compute), which eliminates numerical instability while E1 full fine-tuning naturally consumes **> 4 GB VRAM** (~9 GB with `batch_size=2`, `longest_edge=1024`, SDPA attention, no gradient checkpointing) and remains well within the T4 memory limit.
 - **Identical DocTags Postprocessing:** Zero-shot `granite-docling-258M` emits structural XML tags (`<doctag><text><loc_...>...`). Applying the exact same deterministic `clean_ocr_output()` function to predictions from **all five configurations (E0–E4)** prevents unfair formatting penalties against E0 while keeping evaluation strictly identical.
 
 ### 2.3 Training Hyperparameters & Justification
 
 | Hyperparameter | Value | Justification |
 | :--- | :--- | :--- |
-| Effective Batch Size | `16` (`bs=2 x accum=8`) | Stable gradient estimates across 800 training lines while keeping E1 peak VRAM cleanly in the 5.8–7.5 GB range (>4 GB requirement, safely within 14.5 GB usable T4 VRAM). |
+| Effective Batch Size | `16` (`bs=2 x accum=8`) | Stable gradient estimates across 800 training lines while keeping E1 peak VRAM around 9 GB (>4 GB requirement, safely within the 14.5 GB usable T4 VRAM). |
 | Epochs | `3` (150 optimizer steps) | Sufficient for a 258M pretrained OCR-oriented VLM to adapt to IAM handwriting without overfitting. |
 | Learning Rate (E1, E2) | `5e-5` | Standard conservative LR for full/partial VLM fine-tuning to preserve pretrained visual-linguistic alignment. |
 | Learning Rate (E3, E4) | `2e-4` | Low-rank adapters start near zero and require ~4× higher LR than full fine-tuning to converge in 3 epochs (Dettmers et al., 2023). |
@@ -411,13 +464,10 @@ class GraniteDoclingOCRCollator:
         return batch
 
 def resolve_dtype(for_qlora_compute: bool = False) -> torch.dtype:
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or CONFIG["force_float32"]:
         return torch.float32
     major, _ = torch.cuda.get_device_capability(0)
-    is_t4_or_older = major < 8
-    if is_t4_or_older and CONFIG["force_float32_on_t4"]:
-        return torch.float32
-    return torch.bfloat16 if not is_t4_or_older else torch.float32
+    return torch.bfloat16 if major >= 8 else torch.float32
 
 def cleanup_gpu() -> None:
     gc.collect()
@@ -480,7 +530,7 @@ def build_model_for_experiment(exp_id: str):
         model = AutoModelForImageTextToText.from_pretrained(
             CONFIG["model_id"],
             quantization_config=bnb_config,
-            torch_dtype=compute_dtype,
+            dtype=compute_dtype,
             device_map={"": 0} if torch.cuda.is_available() else None,
             attn_implementation="sdpa",
         )
@@ -502,7 +552,7 @@ def build_model_for_experiment(exp_id: str):
         runtime_dtype = resolve_dtype(for_qlora_compute=False)
         model = AutoModelForImageTextToText.from_pretrained(
             CONFIG["model_id"],
-            torch_dtype=runtime_dtype,
+            dtype=runtime_dtype,
             attn_implementation="sdpa",
         )
         if exp_id == "E0":

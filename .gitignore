@@ -15,6 +15,7 @@ outputs/
 checkpoints/
 kaggle_staging/
 kaggle_downloads/
+smoke_run/
 wandb/
 *.safetensors
 *.bin
