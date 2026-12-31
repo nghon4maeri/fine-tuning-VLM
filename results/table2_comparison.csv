@@ -1,0 +1,6 @@
+Experiment,Method,Trainable Params,CER (%) ↓,WER (%) ↓,Exact Match (%) ↑,Training Time (s) ↓,GPU Memory (GB) ↓,Inference Latency (ms/img) ↓
+E0,E0 - Zero-shot,0,148.51,162.63,2.8,N/A,N/A,1334.9
+E1,E1 - Full fine-tuning,"315,319,872",13.21,22.9,28.4,2247.0,8.77,664.6
+E2,E2 - Partial fine-tuning,"228,886,848",13.84,24.78,22.8,1062.4,4.39,668.3
+E3,E3 - LoRA,"4,884,480",14.29,25.04,24.0,1090.1,2.63,1003.4
+E4,E4 - QLoRA,"4,884,480",13.49,24.04,21.6,1242.9,2.26,1565.1

@@ -1,0 +1,4 @@
+Split,Samples,Avg Chars,Max Chars,Avg Words,Max Words,Avg Size (WxH px),Width Range (px)
+Train,800,43.6,73,8.6,19,1824 x 128,308-3913
+Validation,150,44.5,64,9.3,17,1995 x 128,209-3446
+Test,250,44.1,82,9.2,21,1822 x 128,610-4003

@@ -1,0 +1,7 @@
+=== Automated Quantitative Highlights for Section 5 Discussion ===
+Q1 | E0 -> E1 CER: 148.51% -> 13.21% (delta = -135.30 pp, relative reduction = 91.1%)
+Q1 | E0 -> E1 WER: 162.63% -> 22.90% | EM: 2.80% -> 28.40%
+Q2 | E2 vs E1 CER: 13.84% vs 13.21% (delta = +0.63 pp) | Time saved: +52.7% | VRAM saved: +49.9%
+Q3 | E3 (LoRA) vs E1: Time saved = 51.5%, VRAM saved = 70.0%
+Q3 | E4 (QLoRA) vs E1: Time saved = 44.7%, VRAM saved = 74.2%
+Q4 | E4 (QLoRA) vs E3 (LoRA): CER delta = -0.80 pp | Latency: 1003.4 ms -> 1565.1 ms (+561.7 ms/img)
